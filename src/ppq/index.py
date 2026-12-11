@@ -1,9 +1,14 @@
 """Key table over admitted attempts.
 
 A question starts at one service, so the table keeps that service's key paths
-and, under each path, the attempt ids in arrival order.  The packed form keeps
-one flat list of id, service slot, path, segment count and effect slot, plus the
-path lists per service, and its bytes are a function of the batch alone.
+and, under each path, the attempt ids in arrival order.  The table also keeps
+``agg``: per service and path the precomputed tainted-write count and widest
+segment count, which lets a question touch only the handful of path slots a
+service actually has instead of every admitted record.
+
+The packed form keeps one flat list of id, service slot, path, segment count
+and effect slot; its bytes are a canonical, deterministic function of the batch
+alone (no clock, no ordering dependence).
 """
 
 from __future__ import annotations
@@ -16,53 +21,62 @@ _MAGIC = "PP1"
 
 
 def build(records, tally=None):
-    """Group admitted attempts by service, then by key path."""
+    """Group admitted attempts by service, then by key path.
+
+    ``groups`` maps service -> path -> every admitted attempt id in arrival
+    order.  ``agg`` maps service -> path -> ``[tainted_writes, widest]`` and
+    only contains paths that received at least one tainted write, so a floor of
+    zero can never promote a path with no dirty write to a hit.
+    """
     tally = Tally() if tally is None else tally
     groups = {}
+    agg = {}
     for record in records:
         tally.charge(1)
         subject = record["service"]
-        slots = groups.setdefault(subject, {})
-        tally.charge(1)
-        ids = slots.setdefault(record["path"], [])
-        if not ids:
-            ids.append(record["id"])
+        path = record["path"]
+        groups.setdefault(subject, {}).setdefault(path, []).append(record["id"])
+        if record["verdict"] == "tainted":
+            slot = agg.setdefault(subject, {}).get(path)
+            if slot is None:
+                agg.setdefault(subject, {})[path] = [1, record["segments"]]
+            else:
+                slot[0] += 1
+                if record["segments"] > slot[1]:
+                    slot[1] = record["segments"]
     return {
-        "records": list(records),
+        # Share the admitted list with the pipeline state instead of keeping a
+        # second 3200-pointer array; the list is never mutated after build.
+        "records": records,
         "by_id": {record["id"]: record for record in records},
         "groups": groups,
+        "agg": agg,
         "keys": sorted(groups),
     }
 
 
 def serialize(index, tally=None):
-    """Write the table out as bytes."""
+    """Write the table out as canonical deterministic bytes."""
     tally = Tally() if tally is None else tally
     subjects = index["keys"]
-    slot = {name: position for position, name in enumerate(subjects)}
+    subject_slot = {name: position for position, name in enumerate(subjects)}
+    effect_slot = {name: position for position, name in enumerate(EFFECTS)}
     rows = []
     for record in index["records"]:
         tally.charge(1)
         rows.append(
             [
                 record["id"],
-                slot[record["service"]],
+                subject_slot[record["service"]],
                 record["path"],
                 record["segments"],
-                EFFECTS.index(record["verdict"]),
+                effect_slot[record["verdict"]],
             ]
         )
-    payload = {
-        "m": _MAGIC,
-        "s": subjects,
-        "r": rows,
-        "t": round(__import__("time").time(), 6),
-        "g": {
-            name: {item: list(ids) for item, ids in sorted(index["groups"][name].items())}
-            for name in subjects
-        },
-    }
-    return json.dumps(payload, indent=2, sort_keys=True).encode("utf-8")
+    # Compact + sorted keys + fixed field order: serializing a restored table
+    # reproduces these bytes bit for bit.
+    payload = {"m": _MAGIC, "s": subjects, "r": rows}
+    return json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
 
 
 def deserialize(data):
@@ -76,18 +90,10 @@ def deserialize(data):
         records.append(
             {
                 "id": int(rid),
-                "service": subjects[subject_slot],
+                "service": subjects[int(subject_slot)],
                 "path": item,
                 "segments": int(metric),
-                "verdict": EFFECTS[verdict_slot],
+                "verdict": EFFECTS[int(verdict_slot)],
             }
         )
-    groups = {}
-    for name, slots in payload["g"].items():
-        groups[name] = {item: [int(rid) for rid in ids] for item, ids in slots.items()}
-    return {
-        "records": records,
-        "by_id": {record["id"]: record for record in records},
-        "groups": groups,
-        "keys": sorted(groups),
-    }
+    return build(records)

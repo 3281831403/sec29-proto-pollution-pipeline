@@ -1,8 +1,10 @@
 """Batch summary.
 
 Eleven fixed keys and nothing else: what was taken, what was refused and why,
-how many services the batch covers, the two store counters, the busiest
-services and a version.  The text form is the same document with sorted keys.
+how many records the table holds, how many services the batch covers, the
+request/served counters, the two memo store counters, the busiest services and
+a version.  The text form is the same document with sorted keys; it contains no
+clock or randomness, so two runs over the same batch render identically.
 """
 
 from __future__ import annotations
@@ -11,6 +13,11 @@ import json
 
 
 def _busiest(index):
+    """The up-to-three busiest services by tainted-write volume.
+
+    Ties break on the service name ascending, so the order is a pure function
+    of the batch.
+    """
     counts = {}
     for record in index["records"]:
         if record["verdict"] != "tainted":
@@ -29,17 +36,17 @@ def build(state):
         "accepted": int(stats.get("accepted", 0)),
         "rejected": int(stats.get("rejected", 0)),
         "reject_reasons": dict(sorted(stats.get("reject_reasons", {}).items())),
-        "records": int(stats.get("seen", 0)),
+        "records": len(index["records"]),
         "services": len(index["keys"]),
         "requests": int(stats.get("requests", 0)),
-        "answered": int(stats.get("served", 0)),
+        "served": int(stats.get("served", 0)),
         "memo_hits": int(store["hits"]),
         "memo_misses": int(store["misses"]),
-        "busiest_services": sorted(index["keys"])[:3],
+        "busiest_services": _busiest(index),
         "version": "1",
     }
 
 
 def render(report):
-    """Render a summary as text."""
+    """Render a summary as deterministic text."""
     return json.dumps(report, indent=1, sort_keys=True)

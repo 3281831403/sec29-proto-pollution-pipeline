@@ -22,7 +22,8 @@ __all__ = ["Tally", "EFFECTS", "__version__"]
 
 __version__ = "1"
 
-EFFECTS = (("clean", "tainted"))
+#: The two verdicts an attempt may carry, in stable slot order.
+EFFECTS = ("clean", "tainted")
 
 
 class Tally:
